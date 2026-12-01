@@ -43,7 +43,7 @@ impl Mesh {
                     }))
                 })
                 .collect::<Option<_>>()?;
-            for t in &surface.triangles {
+            for t in &*surface.triangles {
                 let [a, b, c] = t.map(|i| local[i as usize]);
                 if a != b && b != c && c != a && seen.insert((rotated([a, b, c]), surface.part)) {
                     triangles.push([a, b, c]);
@@ -301,11 +301,11 @@ pub fn block(
     let n = u32::try_from(xyz.len())
         .ok()
         .filter(|&n| n <= u32::MAX / 2)?;
-    let surface = |part, triangles| Surface {
+    let surface = |part, triangles: Vec<[u32; 3]>| Surface {
         part,
         lods: Lods::Both,
         positions: Vec::new(),
-        triangles,
+        triangles: triangles.into(),
     };
     let walls = triangles
         .iter()

@@ -249,7 +249,7 @@ pub fn describe(names: &[String], feature: &TileFeature) -> String {
     let MValue::Str(Some(parts)) = &feature.m_values()[0] else {
         panic!("{:?}", feature.m_values());
     };
-    for part in ["wall", "roof", "ground", "window", "door"] {
+    for part in ["wall", "roof", "ground", "window", "door", "trunk", "crown"] {
         let count = parts.iter().filter(|p| *p == part).count();
         if count > 0 {
             write!(out, " {part}={count}").unwrap();

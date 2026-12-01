@@ -14,7 +14,7 @@ use rayon::prelude::*;
 
 use super::merge::{Footprint, merge};
 use super::mesh::{MAX_GROUND_SLOPE_METRES, Mesh, block, clip_below_ground, drop_ground_caps};
-use super::model::{Building, Lods, Part, Surface};
+use super::model::{Building, FeatureKind, Lods, Part, Surface};
 use super::simplify::simplify;
 use crate::convert::from_geojson::{mercator_unit, tile_index};
 use crate::convert::{Reencoder, tiled};
@@ -237,6 +237,9 @@ fn place(
 ) -> Option<(Tile, Placed)> {
     let tier = Tier::of(zoom, max_zoom);
     let detail = tier.detail();
+    if building.kind == FeatureKind::Vegetation && tier == Tier::Merged {
+        return None;
+    }
     let lod = LodSurfaces::new(
         building
             .surfaces
@@ -249,6 +252,39 @@ fn place(
     let tile = Tile::of(lod.centre, zoom);
     let extent = tile.extent();
     let pixel = f64::from(extent) / TILE_PIXELS;
+    if building.kind == FeatureKind::Vegetation {
+        let points = lod.points(tile, extent, z_step)?;
+        let (min_x, max_x, min_y, max_y) = points.iter().flatten().fold(
+            (i32::MAX, i32::MIN, i32::MAX, i32::MIN),
+            |(x0, x1, y0, y1), &[x, y, _]| (x0.min(x), x1.max(x), y0.min(y), y1.max(y)),
+        );
+        let span = (f64::from(max_x) - f64::from(min_x)).max(f64::from(max_y) - f64::from(min_y));
+        let keep = match tier {
+            Tier::Highest => span >= 1.0 * pixel,
+            Tier::Lod2 => lod.height >= 8.0 || span >= 3.5 * pixel,
+            Tier::Coarse => lod.height >= COARSE_3D_MIN_METRES && span >= 3.5 * pixel,
+            Tier::Merged => false,
+        };
+        if !keep {
+            return None;
+        }
+        let mut mesh = Mesh::weld(lod.surfaces.iter().copied(), &points)?;
+        if !building.pre_simplified {
+            if !detail.ground_caps {
+                drop_ground_caps(&mut mesh, z_step);
+            }
+            let metres = tile.width() / f64::from(extent);
+            let error = detail.error_metres + detail.error_pixels * tile.width() / TILE_PIXELS;
+            mesh = simplify(
+                &mesh,
+                [metres, metres, z_step.metres()],
+                error,
+                detail.prune,
+            )?;
+        }
+        mesh.orient_outward();
+        return (!mesh.triangles.is_empty()).then_some((tile, Placed::Mesh(mesh)));
+    }
     let landmark = lod.height >= LANDMARK_MIN_METRES;
     if tier == Tier::Merged && !landmark {
         let (points, ground) = if flat_ground {

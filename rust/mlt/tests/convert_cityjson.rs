@@ -1021,3 +1021,68 @@ fn flat_ground_clips_below_a_cityjson_ground_attribute() {
         );
     }
 }
+
+#[test]
+fn solitary_vegetation_geometry_templates_tile_into_trunk_and_crown() {
+    let dir = TempDir::new();
+    let mut tpl_verts = Vec::new();
+    // Stem box [-0.3..0.3, -0.3..0.3, 0..4] + canopy box [-3..3, -3..3, 3.5..10]
+    for &[x0, y0, z0, x1, y1, z1] in &[
+        [-0.3, -0.3, 0.0, 0.3, 0.3, 4.0],
+        [-3.0, -3.0, 3.5, 3.0, 3.0, 10.0],
+    ] {
+        tpl_verts.extend([
+            json!([x0, y0, z0]),
+            json!([x1, y0, z0]),
+            json!([x1, y1, z0]),
+            json!([x0, y1, z0]),
+            json!([x0, y0, z1]),
+            json!([x1, y0, z1]),
+            json!([x1, y1, z1]),
+            json!([x0, y1, z1]),
+        ]);
+    }
+    let mut doc = delft(
+        &json!({
+            "tree-1": {
+                "type": "SolitaryVegetationObject",
+                "geometry": [{
+                    "type": "GeometryInstance",
+                    "template": 0,
+                    "boundaries": [0],
+                    "transformationMatrix": [1.2, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 0.0, 1.4, 0.0, 0.0, 0.0, 0.0, 1.0]
+                }]
+            }
+        }),
+        &json!([[0, 0, 2500]]),
+    );
+    doc["geometry-templates"] = json!({
+        "templates": [{
+            "type": "MultiSolid",
+            "lod": "2",
+            "boundaries": [[box_shell(0)], [box_shell(8)]]
+        }],
+        "vertices-templates": tpl_verts,
+    });
+    let input = write_json(&dir, "trees.city.json", &doc);
+    let output = dir.0.join("out");
+    convert(
+        &input,
+        &output,
+        &[
+            "--mlt-version",
+            "2",
+            "--min-zoom",
+            "15",
+            "--max-zoom",
+            "16",
+            "--verify",
+        ],
+    );
+    let z16 = tiles(&output, 16);
+    assert!(z16.contains("gml_id=tree-1"), "{z16}");
+    assert!(
+        z16.contains("trunk=12 crown=12 closed") && z16.contains("outward"),
+        "{z16}"
+    );
+}

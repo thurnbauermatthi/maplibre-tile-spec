@@ -68,7 +68,7 @@ impl Footprint {
             let [mut min, mut max] = [[i32::MAX; 2], [i32::MIN; 2]];
             if flat_ground {
                 for (s, p) in surfaces.iter().zip(points) {
-                    for t in &s.triangles {
+                    for t in s.triangles.iter() {
                         let t = t.map(|i| p[i as usize]);
                         if t.iter().any(|v| v[2] > ground) {
                             for v in above_ground(t, ground).into_iter().flatten() {
@@ -788,7 +788,11 @@ fn weld(walls: &[[[i32; 3]; 3]], roof: &[[[i32; 3]; 3]]) -> Option<Mesh> {
             part,
             lods: Lods::Both,
             positions: Vec::new(),
-            triangles: (0..corners).step_by(3).map(|c| [c, c + 1, c + 2]).collect(),
+            triangles: (0..corners)
+                .step_by(3)
+                .map(|c| [c, c + 1, c + 2])
+                .collect::<Vec<_>>()
+                .into(),
         };
         Some((surface, triangles.iter().flatten().copied().collect()))
     };
@@ -831,7 +835,7 @@ mod tests {
             part: Part::Roof,
             lods: Lods::Both,
             positions: Vec::new(),
-            triangles: vec![[0, 1, 2]],
+            triangles: vec![[0, 1, 2]].into(),
         };
         let points = vec![vec![[0, 0, 10], [20, 0, -10], [0, 20, 10]]];
         let footprint = Footprint::new(&[&roof], &points, 0, true).unwrap();

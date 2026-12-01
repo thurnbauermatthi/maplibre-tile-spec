@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::{Result as AnyResult, bail};
 use serde_json::{Map, Value};
@@ -10,11 +11,20 @@ use serde_json::{Map, Value};
 use super::crs::Reprojector;
 use super::lods;
 use super::triangulate::{Triangulator, dot};
+use super::vegetation::{self, PreparedTemplate, det3x3, transform_point};
 
 /// The up component of a unit normal above which a surface without semantics is a roof.
 const ROOF_MIN_UP: f64 = 0.34;
 
-/// The part of a building a triangle belongs to, its `part` m-value.
+/// A 4x4 row-major identity transformation matrix.
+pub const IDENTITY_MATRIX: [f64; 16] = [
+    1.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0, //
+    0.0, 0.0, 0.0, 1.0,
+];
+
+/// The part of a building or tree a triangle belongs to, its `part` m-value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Part {
     Wall,
@@ -22,6 +32,8 @@ pub enum Part {
     Ground,
     Window,
     Door,
+    Trunk,
+    Crown,
 }
 
 impl Part {
@@ -33,6 +45,8 @@ impl Part {
             Self::Ground => "ground",
             Self::Window => "window",
             Self::Door => "door",
+            Self::Trunk => "trunk",
+            Self::Crown => "crown",
         }
     }
 }
@@ -63,11 +77,13 @@ impl Semantic {
     }
 }
 
-/// What a city object is to the building it belongs to.
+/// What a city object is to the feature it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectKind {
     /// A building, bridge or tunnel, each of which becomes one feature.
     Root,
+    /// A solitary tree or plant cover, each of which becomes one vegetation feature.
+    Vegetation,
     /// A part that picks its own highest LOD, such as a building part.
     Part,
     /// An installation, which picks its own highest LOD and is left out of LOD2.
@@ -75,11 +91,12 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    /// The kind of a `CityGML` element or `CityJSON` object type, `None` if it is no part of a building, bridge or tunnel.
+    /// The kind of a `CityGML` element or `CityJSON` object type, `None` if it is no supported city object.
     #[must_use]
     pub fn of(name: &str) -> Option<Self> {
         Some(match name {
             "Building" | "Bridge" | "Tunnel" => Self::Root,
+            "SolitaryVegetationObject" | "PlantCover" => Self::Vegetation,
             "BuildingPart"
             | "BuildingConstructiveElement"
             | "BridgePart"
@@ -93,6 +110,14 @@ impl ObjectKind {
             _ => return None,
         })
     }
+}
+
+/// Whether a feature is a building-like structure or vegetation, which simplify and merge differently across zooms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FeatureKind {
+    #[default]
+    Building,
+    Vegetation,
 }
 
 /// A level of detail: `2` in `CityGML`, or `2.2` in `CityJSON`.
@@ -227,11 +252,29 @@ pub struct OwnedPolygon {
     pub polygon: SourcePolygon,
 }
 
-/// A building, bridge or tunnel as read, in source coordinates.
+/// A prototype geometry in local coordinates that `ImplicitGeometry` instances place and scale.
+#[derive(Debug, Default, PartialEq)]
+pub struct SourceTemplate {
+    pub polygons: Vec<SourcePolygon>,
+}
+
+/// An `ImplicitGeometry` placement of a [`SourceTemplate`] in source coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImplicitPlacement {
+    pub owner: u32,
+    pub lod: Lod,
+    pub template: usize,
+    pub matrix: [f64; 16],
+    pub reference_point: [f64; 3],
+}
+
+/// A building, bridge, tunnel or vegetation object as read, in source coordinates.
 #[derive(Debug, PartialEq)]
 pub struct SourceObject {
     pub id: Option<String>,
+    pub kind: FeatureKind,
     pub polygons: Vec<OwnedPolygon>,
+    pub placements: Vec<ImplicitPlacement>,
     /// The owners that are installations.
     pub installations: HashSet<u32>,
     /// The points of its `lodNTerrainIntersection` curves, where it meets the ground.
@@ -246,6 +289,7 @@ pub struct SourceDocument {
     pub crs: Option<String>,
     /// Whether positions in a geographic CRS are longitude first, as in `CityJSON`, rather than latitude first, as in GML.
     pub lon_first: bool,
+    pub templates: Vec<SourceTemplate>,
     pub city_objects: Vec<SourceObject>,
 }
 
@@ -253,10 +297,31 @@ impl SourceDocument {
     /// The first position of the file, if it holds one.
     #[must_use]
     pub fn first(&self) -> Option<[f64; 3]> {
-        self.city_objects
-            .iter()
-            .flat_map(|o| &o.polygons)
-            .find_map(|p| p.polygon.points.first().copied())
+        for object in &self.city_objects {
+            if let Some(p) = object
+                .polygons
+                .iter()
+                .find_map(|p| p.polygon.points.first().copied())
+            {
+                return Some(p);
+            }
+            for placement in &object.placements {
+                if let Some(local) = self
+                    .templates
+                    .get(placement.template)
+                    .and_then(|t| t.polygons.first())
+                    .and_then(|p| p.points.first())
+                    .copied()
+                {
+                    return Some(transform_point(
+                        &placement.matrix,
+                        placement.reference_point,
+                        local,
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// Swaps the first two coordinates of every position, so a geographic CRS reads latitude first.
@@ -269,6 +334,9 @@ impl SourceDocument {
             for p in polygons.chain(&mut object.terrain_points) {
                 p.swap(0, 1);
             }
+            for placement in &mut object.placements {
+                placement.reference_point.swap(0, 1);
+            }
         }
         self.lon_first = !self.lon_first;
     }
@@ -279,29 +347,67 @@ pub struct Surface {
     pub part: Part,
     pub lods: Lods,
     pub positions: Vec<[f64; 3]>,
-    pub triangles: Vec<[u32; 3]>,
+    pub triangles: Arc<[[u32; 3]]>,
 }
 
-/// A building with triangulated geodetic surfaces.
+/// A building or vegetation feature with triangulated geodetic surfaces.
 pub struct Building {
     pub id: Option<String>,
+    pub kind: FeatureKind,
+    pub pre_simplified: bool,
     pub surfaces: Vec<Surface>,
     pub terrain: Vec<[f64; 3]>,
-    /// The ground height that `--ground-attribute` names, in metres.
+    /// The ground height that `--ground-attribute` or a vegetation reference point names, in metres.
     pub ground: Option<f64>,
     pub attributes: Map<String, Value>,
 }
 
 impl Building {
-    /// Picks the polygons of `object` that the meshes hold, only those of `lod` if given, then triangulates and reprojects them with `reprojector`.
-    /// A polygon without semantics is a roof, wall or ground by the way it faces.
+    /// Picks the polygons and implicit placements of `object` that the meshes hold, only those of `lod` if given,
+    /// then triangulates and reprojects them with `reprojector`.
+    /// A building polygon without semantics is a roof, wall or ground by the way it faces.
     /// `None` if no polygon has an area.
     pub fn new(
-        object: SourceObject,
+        mut object: SourceObject,
+        templates: &[SourceTemplate],
+        prepared_veg: &[Option<PreparedTemplate>],
         lod: Option<Lod>,
         reprojector: &Reprojector,
         triangulator: &mut Triangulator,
     ) -> AnyResult<Option<Self>> {
+        if object.kind == FeatureKind::Vegetation {
+            return Self::new_vegetation(object, prepared_veg, lod, reprojector, triangulator);
+        }
+        for placement in object.placements {
+            let Some(template) = templates.get(placement.template) else {
+                continue;
+            };
+            let reverse = det3x3(&placement.matrix) < 0.0;
+            for proto in &template.polygons {
+                let mut points: Vec<[f64; 3]> = proto
+                    .points
+                    .iter()
+                    .map(|&p| transform_point(&placement.matrix, placement.reference_point, p))
+                    .collect();
+                if reverse {
+                    let mut start = 0;
+                    for &end in &proto.ends {
+                        points[start..end].reverse();
+                        start = end;
+                    }
+                }
+                object.polygons.push(OwnedPolygon {
+                    owner: placement.owner,
+                    lod: placement.lod,
+                    polygon: SourcePolygon {
+                        part: proto.part,
+                        lods: Lods::Both,
+                        points,
+                        ends: proto.ends.clone(),
+                    },
+                });
+            }
+        }
         let polygons = lods::resolve(object.polygons, &object.installations, lod);
         let mut surfaces = Vec::with_capacity(polygons.len());
         for polygon in polygons {
@@ -330,7 +436,7 @@ impl Building {
                 part,
                 lods: polygon.lods,
                 positions,
-                triangles,
+                triangles: triangles.into(),
             });
         }
         if surfaces.is_empty() {
@@ -342,9 +448,84 @@ impl Building {
         }
         Ok(Some(Self {
             id: object.id,
+            kind: FeatureKind::Building,
+            pre_simplified: false,
             surfaces,
             terrain,
             ground: None,
+            attributes: object.attributes,
+        }))
+    }
+
+    fn new_vegetation(
+        object: SourceObject,
+        prepared_veg: &[Option<PreparedTemplate>],
+        lod: Option<Lod>,
+        reprojector: &Reprojector,
+        triangulator: &mut Triangulator,
+    ) -> AnyResult<Option<Self>> {
+        let mut surfaces = Vec::new();
+        let mut min_ground = f64::INFINITY;
+        let mut pre_simplified = !object.placements.is_empty() && object.polygons.is_empty();
+
+        if !object.placements.is_empty() {
+            let mut best_lod: Option<Lod> = None;
+            for p in &object.placements {
+                if lod.is_none_or(|want| p.lod == want) {
+                    best_lod = Some(best_lod.map_or(p.lod, |cur| cur.max(p.lod)));
+                }
+            }
+            if let Some(target_lod) = best_lod {
+                for placement in &object.placements {
+                    if placement.lod != target_lod {
+                        continue;
+                    }
+                    let Some(prepared) = prepared_veg
+                        .get(placement.template)
+                        .and_then(Option::as_ref)
+                    else {
+                        continue;
+                    };
+                    let (placed, ground) = vegetation::instantiate_template(
+                        prepared,
+                        &placement.matrix,
+                        placement.reference_point,
+                        reprojector,
+                    )?;
+                    min_ground = min_ground.min(ground);
+                    pre_simplified &= prepared.pre_simplified;
+                    surfaces.extend(placed);
+                }
+            }
+        }
+
+        if !object.polygons.is_empty()
+            && let Some((explicit, ground, explicit_pre)) =
+                vegetation::explicit_surfaces(object.polygons, lod, reprojector, triangulator)?
+        {
+            min_ground = min_ground.min(ground);
+            pre_simplified = if surfaces.is_empty() {
+                explicit_pre
+            } else {
+                pre_simplified && explicit_pre
+            };
+            surfaces.extend(explicit);
+        }
+
+        if surfaces.is_empty() {
+            return Ok(None);
+        }
+        let mut terrain = object.terrain_points;
+        if !terrain.is_empty() {
+            reprojector.to_geodetic(&mut terrain)?;
+        }
+        Ok(Some(Self {
+            id: object.id,
+            kind: FeatureKind::Vegetation,
+            pre_simplified,
+            surfaces,
+            terrain,
+            ground: min_ground.is_finite().then_some(min_ground),
             attributes: object.attributes,
         }))
     }

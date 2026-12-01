@@ -1,6 +1,6 @@
 //! One pass over a `CityGML` document by local names, so that `CityGML` 2.0 and 3.0 and any namespace prefixes read alike.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 
 use anyhow::{Result as AnyResult, bail};
@@ -10,22 +10,29 @@ use serde_json::Map;
 
 use super::crs::epsg_of_srs_name;
 use super::model::{
-    Lod, ObjectKind, OwnedPolygon, Part, Rings, Semantic, SourceDocument, SourceObject,
+    FeatureKind, IDENTITY_MATRIX, ImplicitPlacement, Lod, ObjectKind, OwnedPolygon, Part, Rings,
+    Semantic, SourceDocument, SourceObject, SourcePolygon, SourceTemplate,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tag {
-    CityObject,
+    CityObject(FeatureKind),
     /// A part of a city object that picks its own highest LOD, such as a building part or installation.
     Owner {
         installation: bool,
     },
     Semantic(Part),
-    /// Content not seen from outside: closure surfaces, interiors, LOD0, LOD4, curves, appearances and implicit geometries.
+    /// Content not seen from outside: closure surfaces, interiors, LOD0, LOD4, curves and appearances.
     Skip,
     /// An `OrientableSurface` whose `orientation="-"` flips the winding of polygons inside it.
     OrientableSurface(bool),
     TerrainIntersection,
+    ImplicitGeometry,
+    TransformationMatrix,
+    ReferencePoint,
+    RelativeGeometry {
+        inline: bool,
+    },
     /// An `lodN` geometry property.
     Lod(u8),
     Polygon,
@@ -39,7 +46,8 @@ enum Tag {
 fn tag(name: &[u8]) -> Tag {
     if let Ok(name) = std::str::from_utf8(name) {
         match ObjectKind::of(name) {
-            Some(ObjectKind::Root) => return Tag::CityObject,
+            Some(ObjectKind::Root) => return Tag::CityObject(FeatureKind::Building),
+            Some(ObjectKind::Vegetation) => return Tag::CityObject(FeatureKind::Vegetation),
             Some(ObjectKind::Part) => {
                 return Tag::Owner {
                     installation: false,
@@ -69,8 +77,11 @@ fn tag(name: &[u8]) -> Tag {
         | b"hollowSpace"
         | b"tunnelFurniture"
         | b"appearance"
-        | b"appearanceMember"
-        | b"ImplicitGeometry" => Tag::Skip,
+        | b"appearanceMember" => Tag::Skip,
+        b"ImplicitGeometry" => Tag::ImplicitGeometry,
+        b"transformationMatrix" => Tag::TransformationMatrix,
+        b"referencePoint" => Tag::ReferencePoint,
+        b"relativeGMLGeometry" | b"relativeGeometry" => Tag::RelativeGeometry { inline: false },
         b"OrientableSurface" => Tag::OrientableSurface(false),
         b"Polygon" | b"Triangle" | b"Rectangle" | b"PolygonPatch" => Tag::Polygon,
         b"interior" | b"innerBoundaryIs" => Tag::Interior,
@@ -140,6 +151,24 @@ pub fn parse<R: BufRead>(reader: R) -> AnyResult<SourceDocument> {
     }
 }
 
+struct ImplicitState {
+    matrix: [f64; 16],
+    reference_point: Option<[f64; 3]>,
+    template: Option<usize>,
+    broken: bool,
+}
+
+impl Default for ImplicitState {
+    fn default() -> Self {
+        Self {
+            matrix: IDENTITY_MATRIX,
+            reference_point: None,
+            template: None,
+            broken: false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct DocumentParser {
     stack: Vec<Tag>,
@@ -149,6 +178,15 @@ struct DocumentParser {
     reverse_flips: u32,
     /// The enclosing `lodNTerrainIntersection` properties.
     terrain_depth: u32,
+    /// The enclosing `referencePoint` properties of an `ImplicitGeometry`.
+    reference_point_depth: u32,
+    /// The enclosing inline `relativeGMLGeometry` properties.
+    relative_depth: u32,
+    /// `gml:id` of the inline prototype geometry currently being read.
+    relative_id: Option<String>,
+    relative_polygons: Vec<SourcePolygon>,
+    implicit: Option<ImplicitState>,
+    template_ids: HashMap<String, usize>,
     /// The city object being read.
     city_object: Option<SourceObject>,
     owners: Vec<u32>,
@@ -159,7 +197,7 @@ struct DocumentParser {
     in_coordinates: bool,
     /// The `srsDimension` of the polygon being read, which its rings and positions may override.
     polygon_dimension: Option<String>,
-    /// The `srsDimension` of the ring being read.
+    /// The `srsDimension` of the ring or point being read.
     dimension: Option<String>,
     /// Whether a coordinate of the ring is not a finite number.
     unreadable: bool,
@@ -178,6 +216,16 @@ fn attribute(e: &BytesStart<'_>, local: &[u8]) -> Option<String> {
 }
 
 impl DocumentParser {
+    fn intern_template(&mut self, id: &str) -> usize {
+        if let Some(&idx) = self.template_ids.get(id) {
+            return idx;
+        }
+        let idx = self.document.templates.len();
+        self.document.templates.push(SourceTemplate::default());
+        self.template_ids.insert(id.to_owned(), idx);
+        idx
+    }
+
     fn start(&mut self, e: &BytesStart<'_>) {
         if !self.skip
             && let Some(name) = attribute(e, b"srsName")
@@ -192,14 +240,45 @@ impl DocumentParser {
                 }
             }
         }
-        let tag = match (self.skip, tag(e.local_name().as_ref().as_bytes())) {
+        let raw_tag = tag(e.local_name().as_ref().as_bytes());
+        if !self.skip
+            && self.relative_depth > 0
+            && self.relative_id.is_none()
+            && !matches!(raw_tag, Tag::Polygon | Tag::Ring | Tag::Coordinates)
+            && let Some(id) = attribute(e, b"id")
+        {
+            self.relative_id = Some(id);
+        }
+        if !self.skip
+            && self.reference_point_depth > 0
+            && e.local_name().as_ref().as_bytes() == b"Point"
+            && let Some(dim) = attribute(e, b"srsDimension")
+        {
+            self.dimension = Some(dim);
+        }
+        let tag = match (self.skip, raw_tag) {
             (true, _) => Tag::Other,
-            (false, Tag::CityObject) if self.city_object.is_some() => Tag::Owner {
-                installation: false,
+            (false, Tag::CityObject(kind)) if self.city_object.is_some() => Tag::Owner {
+                installation: kind == FeatureKind::Vegetation,
             },
             (false, Tag::OrientableSurface(_)) => {
                 let flipped = attribute(e, b"orientation").is_some_and(|o| o.trim() == "-");
                 Tag::OrientableSurface(flipped)
+            }
+            (false, Tag::RelativeGeometry { .. }) => {
+                if let Some(href) = attribute(e, b"href") {
+                    let id = href.trim();
+                    let id = id.strip_prefix('#').unwrap_or(id);
+                    if !id.is_empty() {
+                        let idx = self.intern_template(id);
+                        if let Some(imp) = &mut self.implicit {
+                            imp.template = Some(idx);
+                        }
+                    }
+                    Tag::RelativeGeometry { inline: false }
+                } else {
+                    Tag::RelativeGeometry { inline: true }
+                }
             }
             (false, tag) => tag,
         };
@@ -208,10 +287,12 @@ impl DocumentParser {
             reason = "only the tags that collect something start anything"
         )]
         match tag {
-            Tag::CityObject => {
+            Tag::CityObject(kind) => {
                 self.city_object = Some(SourceObject {
                     id: attribute(e, b"id"),
+                    kind,
                     polygons: Vec::new(),
+                    placements: Vec::new(),
                     installations: HashSet::new(),
                     terrain_points: Vec::new(),
                     attributes: Map::new(),
@@ -220,6 +301,27 @@ impl DocumentParser {
             Tag::Skip => self.skip = true,
             Tag::OrientableSurface(true) => self.reverse_flips += 1,
             Tag::TerrainIntersection => self.terrain_depth += 1,
+            Tag::ImplicitGeometry => {
+                self.implicit = Some(ImplicitState::default());
+            }
+            Tag::TransformationMatrix if self.implicit.is_some() => {
+                self.numbers.clear();
+                self.unreadable = false;
+                self.in_coordinates = true;
+            }
+            Tag::ReferencePoint if self.implicit.is_some() => {
+                self.reference_point_depth += 1;
+                self.numbers.clear();
+                self.unreadable = false;
+                self.dimension = attribute(e, b"srsDimension");
+            }
+            Tag::RelativeGeometry { inline: true } => {
+                self.relative_depth += 1;
+                if self.relative_depth == 1 {
+                    self.relative_polygons.clear();
+                    self.relative_id = attribute(e, b"id");
+                }
+            }
             Tag::Owner { installation } => {
                 self.next_owner += 1;
                 self.owners.push(self.next_owner);
@@ -261,7 +363,7 @@ impl DocumentParser {
             return;
         };
         match tag {
-            Tag::CityObject => self.end_city_object(),
+            Tag::CityObject(_) => self.end_city_object(),
             Tag::Skip => self.skip = false,
             Tag::OrientableSurface(flipped) => {
                 if flipped {
@@ -269,6 +371,58 @@ impl DocumentParser {
                 }
             }
             Tag::TerrainIntersection => self.terrain_depth -= 1,
+            Tag::ImplicitGeometry => self.end_implicit_geometry(),
+            Tag::TransformationMatrix => {
+                self.in_coordinates = false;
+                if let Some(imp) = &mut self.implicit {
+                    if !self.unreadable
+                        && let Ok(matrix) = <[f64; 16]>::try_from(self.numbers.as_slice())
+                    {
+                        imp.matrix = matrix;
+                    } else {
+                        imp.broken = true;
+                    }
+                }
+            }
+            Tag::ReferencePoint => {
+                if self.reference_point_depth > 0 {
+                    self.reference_point_depth -= 1;
+                    let pts = positions(&self.numbers, self.dimension.as_deref(), self.unreadable);
+                    if let Some(imp) = &mut self.implicit {
+                        if let [pt] = pts {
+                            imp.reference_point = Some(*pt);
+                        } else {
+                            imp.broken = true;
+                        }
+                    }
+                }
+            }
+            Tag::RelativeGeometry { inline: true } => {
+                if self.relative_depth > 0 {
+                    self.relative_depth -= 1;
+                    if self.relative_depth == 0 {
+                        let polygons = std::mem::take(&mut self.relative_polygons);
+                        let id = self.relative_id.take();
+                        let idx = if let Some(id) = id {
+                            let idx = self.intern_template(&id);
+                            if !polygons.is_empty() {
+                                self.document.templates[idx].polygons = polygons;
+                            }
+                            Some(idx)
+                        } else if !polygons.is_empty() {
+                            let idx = self.document.templates.len();
+                            self.document.templates.push(SourceTemplate { polygons });
+                            Some(idx)
+                        } else {
+                            None
+                        };
+                        if let (Some(imp), Some(idx)) = (&mut self.implicit, idx) {
+                            imp.template = Some(idx);
+                        }
+                    }
+                }
+            }
+            Tag::RelativeGeometry { inline: false } | Tag::Interior | Tag::Other => {}
             Tag::Owner { .. } => {
                 self.owners.pop();
                 self.semantics.pop();
@@ -287,8 +441,31 @@ impl DocumentParser {
                 }
             }
             Tag::Polygon => self.end_polygon(),
-            Tag::Interior | Tag::Other => {}
         }
+    }
+
+    fn end_implicit_geometry(&mut self) {
+        let Some(imp) = self.implicit.take() else {
+            return;
+        };
+        if imp.broken {
+            return;
+        }
+        let (Some(&lod), Some(city_object), Some(template), Some(reference_point)) = (
+            self.lods.last(),
+            &mut self.city_object,
+            imp.template,
+            imp.reference_point,
+        ) else {
+            return;
+        };
+        city_object.placements.push(ImplicitPlacement {
+            owner: self.owners.last().copied().unwrap_or(0),
+            lod: Lod::new(lod, 0),
+            template,
+            matrix: imp.matrix,
+            reference_point,
+        });
     }
 
     fn end_terrain_curve(&mut self) {
@@ -308,10 +485,14 @@ impl DocumentParser {
 
     fn end_polygon(&mut self) {
         let rings = std::mem::take(&mut self.rings);
-        let (Some(&lod), Some(city_object)) = (self.lods.last(), &mut self.city_object) else {
+        let Some(polygon) = rings.finish(self.semantics.last().copied().flatten()) else {
             return;
         };
-        let Some(polygon) = rings.finish(self.semantics.last().copied().flatten()) else {
+        if self.relative_depth > 0 {
+            self.relative_polygons.push(polygon);
+            return;
+        }
+        let (Some(&lod), Some(city_object)) = (self.lods.last(), &mut self.city_object) else {
             return;
         };
         city_object.polygons.push(OwnedPolygon {
@@ -323,7 +504,7 @@ impl DocumentParser {
 
     fn end_city_object(&mut self) {
         if let Some(city_object) = self.city_object.take()
-            && !city_object.polygons.is_empty()
+            && (!city_object.polygons.is_empty() || !city_object.placements.is_empty())
         {
             self.document.city_objects.push(city_object);
         }

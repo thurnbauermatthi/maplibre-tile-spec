@@ -2005,3 +2005,235 @@ fn flat_ground_keeps_hillside_merged_blocks_at_or_above_zero() {
         "expected merged blocks at z=0..1200 without negative z, got:\n{dump}"
     );
 }
+
+#[test]
+fn implicit_leaf_card_trees_tile_into_closed_trunk_and_crown_without_merging_into_blocks() {
+    use std::f64::consts::TAU;
+    use std::fmt::Write as _;
+
+    let dir = TempDir::new();
+    let mut patches = String::new();
+    let tri = |patches: &mut String, a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        write!(
+            patches,
+            "<gml:Triangle><gml:exterior><gml:LinearRing><gml:posList srsDimension=\"3\">\
+             {} {} {} {} {} {} {} {} {} {} {} {}\
+             </gml:posList></gml:LinearRing></gml:exterior></gml:Triangle>",
+            a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], a[0], a[1], a[2],
+        )
+        .unwrap();
+    };
+    let r = 0.03;
+    for k in 0..4 {
+        let a0 = (f64::from(k) / 4.0) * TAU;
+        let a1 = (f64::from(k + 1) / 4.0) * TAU;
+        let (c0, s0) = (r * a0.cos(), r * a0.sin());
+        let (c1, s1) = (r * a1.cos(), r * a1.sin());
+        tri(&mut patches, [c0, s0, 0.0], [c1, s1, 0.0], [c1, s1, 0.45]);
+        tri(&mut patches, [c0, s0, 0.0], [c1, s1, 0.45], [c0, s0, 0.45]);
+    }
+    // Two root-flare grass-tuft quads near z = 0 (like Hamburg's FME_GeometryIntance0).
+    for sign in [-1.0_f64, 1.0] {
+        let x = sign * 0.06;
+        tri(
+            &mut patches,
+            [x, -0.02, -0.02],
+            [x, 0.02, -0.02],
+            [x, 0.02, 0.02],
+        );
+        tri(
+            &mut patches,
+            [x, -0.02, -0.02],
+            [x, 0.02, 0.02],
+            [x, -0.02, 0.02],
+        );
+    }
+    // Disconnected 2-triangle alpha-card quads throughout the canopy.
+    for i in 0..12 {
+        let ang = (f64::from(i) / 12.0) * TAU;
+        let z0 = 0.25 + 0.55 * (f64::from(i % 4) / 3.0);
+        let rad = 0.35 + 0.12 * (f64::from(i % 3) / 2.0);
+        let (cx, cy) = (rad * ang.cos(), rad * ang.sin());
+        let (tx, ty) = (-0.08 * ang.sin(), 0.08 * ang.cos());
+        let p0 = [cx - tx, cy - ty, z0];
+        let p1 = [cx + tx, cy + ty, z0];
+        let p2 = [cx + tx, cy + ty, z0 + 0.16];
+        let p3 = [cx - tx, cy - ty, z0 + 0.16];
+        tri(&mut patches, p0, p1, p2);
+        tri(&mut patches, p0, p2, p3);
+    }
+
+    let xml = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
+                xmlns:bldg="http://www.opengis.net/citygml/building/2.0"
+                xmlns:veg="http://www.opengis.net/citygml/vegetation/2.0"
+                xmlns:xlink="http://www.w3.org/1999/xlink"
+                xmlns:gml="http://www.opengis.net/gml">
+  <gml:boundedBy><gml:Envelope srsName="urn:adv:crs:ETRS89_UTM32*DE_DHHN92_NH" srsDimension="3"/></gml:boundedBy>
+  <core:cityObjectMember>
+    <veg:SolitaryVegetationObject gml:id="oak_1">
+      <veg:lod2ImplicitRepresentation>
+        <core:ImplicitGeometry>
+          <core:transformationMatrix>10 0 0 0 0 10 0 0 0 0 16 0 0 0 0 1</core:transformationMatrix>
+          <core:relativeGMLGeometry>
+            <gml:TriangulatedSurface gml:id="FME_GeometryIntance0">
+              <gml:trianglePatches>{patches}</gml:trianglePatches>
+            </gml:TriangulatedSurface>
+          </core:relativeGMLGeometry>
+          <core:referencePoint>
+            <gml:Point><gml:pos srsDimension="3">{x1} {y1} 6.5</gml:pos></gml:Point>
+          </core:referencePoint>
+        </core:ImplicitGeometry>
+      </veg:lod2ImplicitRepresentation>
+    </veg:SolitaryVegetationObject>
+  </core:cityObjectMember>
+  <core:cityObjectMember>
+    <veg:SolitaryVegetationObject gml:id="oak_2">
+      <veg:lod2ImplicitRepresentation>
+        <core:ImplicitGeometry>
+          <core:transformationMatrix>0 -12 0 0 12 0 0 0 0 0 18 0 0 0 0 1</core:transformationMatrix>
+          <core:relativeGMLGeometry xlink:href="#FME_GeometryIntance0"/>
+          <core:referencePoint>
+            <gml:Point><gml:pos srsDimension="3">{x2} {y2} 8.0</gml:pos></gml:Point>
+          </core:referencePoint>
+        </core:ImplicitGeometry>
+      </veg:lod2ImplicitRepresentation>
+    </veg:SolitaryVegetationObject>
+  </core:cityObjectMember>
+  {shed}
+</core:CityModel>
+"##,
+        x1 = E + 10.0,
+        y1 = N + 10.0,
+        x2 = E + 30.0,
+        y2 = N + 15.0,
+        shed = building(
+            "shed",
+            &[cuboid(
+                2,
+                [E + 55.0, N + 10.0, 7.0],
+                [E + 65.0, N + 20.0, 11.0]
+            )],
+        ),
+    );
+    let input = dir.write("trees.gml", &xml);
+    let output = dir.0.join("out");
+    convert(
+        &input,
+        &output,
+        &[
+            "--mlt-version",
+            "2",
+            "--min-zoom",
+            "13",
+            "--max-zoom",
+            "16",
+            "--layer",
+            "trees",
+            "--verify",
+        ],
+    );
+
+    let z16 = tiles(&output, 16);
+    assert!(
+        z16.contains("gml_id=oak_1") && z16.contains("trunk=16 crown=36 closed"),
+        "{z16}"
+    );
+    assert!(
+        z16.contains("gml_id=oak_2") && z16.contains("outward"),
+        "{z16}"
+    );
+    assert!(
+        !z16.contains("inward") && !z16.contains("inconsistent"),
+        "{z16}"
+    );
+
+    let z15 = tiles(&output, 15);
+    assert!(
+        z15.contains("gml_id=oak_1") && z15.contains("crown=16 closed"),
+        "{z15}"
+    );
+    assert!(!z15.contains("trunk="), "{z15}");
+
+    // At z14 (Tier::Coarse), larger crowns (>= 3.5 px, oak_2) remain while smaller ones (oak_1) drop out.
+    let z14 = tiles(&output, 14);
+    assert!(
+        z14.contains("gml_id=oak_2") && !z14.contains("gml_id=oak_1"),
+        "{z14}"
+    );
+    assert!(z14.contains("crown=16 closed"), "{z14}");
+
+    // At z13 (Tier::Merged), the shed merges into buildings=1, while vegetation is omitted rather than merged.
+    let z13 = tiles(&output, 13);
+    assert!(z13.contains("buildings=1"), "{z13}");
+    assert!(
+        !z13.contains("oak_1") && !z13.contains("oak_2") && !z13.contains("crown="),
+        "{z13}"
+    );
+}
+
+#[test]
+fn explicit_solid_vegetation_classifies_stem_and_canopy_into_trunk_and_crown() {
+    use std::fmt::Write as _;
+
+    let dir = TempDir::new();
+    let mut polys = String::new();
+    for (_, ring) in cuboid_faces([E + 9.6, N + 9.6, 5.0], [E + 10.4, N + 10.4, 9.5]) {
+        write!(
+            polys,
+            "<gml:surfaceMember>{}</gml:surfaceMember>",
+            polygon(&ring, &[])
+        )
+        .unwrap();
+    }
+    for (_, ring) in cuboid_faces([E + 6.0, N + 6.0, 8.5], [E + 14.0, N + 14.0, 16.0]) {
+        write!(
+            polys,
+            "<gml:surfaceMember>{}</gml:surfaceMember>",
+            polygon(&ring, &[])
+        )
+        .unwrap();
+    }
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
+                xmlns:veg="http://www.opengis.net/citygml/vegetation/2.0"
+                xmlns:gml="http://www.opengis.net/gml">
+  <gml:boundedBy><gml:Envelope srsName="EPSG:25832" srsDimension="3"/></gml:boundedBy>
+  <core:cityObjectMember>
+    <veg:SolitaryVegetationObject gml:id="linden">
+      <veg:lod2Geometry><gml:MultiSurface>{polys}</gml:MultiSurface></veg:lod2Geometry>
+    </veg:SolitaryVegetationObject>
+  </core:cityObjectMember>
+</core:CityModel>
+"#
+    );
+    let input = dir.write("linden.gml", &xml);
+    let output = dir.0.join("out");
+    convert(
+        &input,
+        &output,
+        &[
+            "--mlt-version",
+            "2",
+            "--min-zoom",
+            "15",
+            "--max-zoom",
+            "16",
+            "--verify",
+        ],
+    );
+    let z16 = tiles(&output, 16);
+    assert!(z16.contains("gml_id=linden"), "{z16}");
+    assert!(
+        z16.contains("trunk=12 crown=12 closed") && z16.contains("outward"),
+        "{z16}"
+    );
+    let z15 = tiles(&output, 15);
+    assert!(
+        z15.contains("gml_id=linden") && z15.contains("crown=12 closed"),
+        "{z15}"
+    );
+    assert!(!z15.contains("trunk="), "{z15}");
+}

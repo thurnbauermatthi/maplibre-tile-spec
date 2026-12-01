@@ -9,7 +9,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use super::model::{
-    Lod, ObjectKind, OwnedPolygon, Part, Rings, Semantic, SourceDocument, SourceObject,
+    FeatureKind, IDENTITY_MATRIX, ImplicitPlacement, Lod, ObjectKind, OwnedPolygon, Part, Rings,
+    Semantic, SourceDocument, SourceObject, SourceTemplate,
 };
 
 // CityJSON allows extension members ("+name") and more, so unknown fields are ignored, as for GeoJSON.
@@ -21,6 +22,16 @@ struct File {
     metadata: Option<Metadata>,
     #[serde(rename = "CityObjects", deserialize_with = "in_file_order")]
     objects: Vec<(String, Object)>,
+    vertices: Vec<[f64; 3]>,
+    #[serde(rename = "geometry-templates")]
+    geometry_templates: Option<GeometryTemplates>,
+}
+
+#[derive(Deserialize)]
+struct GeometryTemplates {
+    #[serde(default)]
+    templates: Vec<Geometry>,
+    #[serde(rename = "vertices-templates", default)]
     vertices: Vec<[f64; 3]>,
 }
 
@@ -68,9 +79,18 @@ enum Geometry {
     Solid(Geometric<Vec<Shell>, Values2>),
     MultiSolid(Geometric<Vec<Vec<Shell>>, Values3>),
     CompositeSolid(Geometric<Vec<Vec<Shell>>, Values3>),
-    /// Points, curves and geometry instances, which hold no surface of their own.
+    GeometryInstance(GeometryInstance),
+    /// Points and curves, which hold no surface of their own.
     #[serde(other)]
     Other,
+}
+
+#[derive(Deserialize)]
+struct GeometryInstance {
+    template: usize,
+    boundaries: Vec<usize>,
+    #[serde(rename = "transformationMatrix")]
+    matrix: Option<[f64; 16]>,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +192,31 @@ pub fn parse(bytes: &[u8]) -> AnyResult<SourceDocument> {
         }
     }
 
+    let (templates, template_lods) = if let Some(gt) = &file.geometry_templates {
+        let tpl_reader = Reader {
+            vertices: &gt.vertices,
+            scale: [1.0; 3],
+            translate: [0.0; 3],
+        };
+        let mut tpls = Vec::with_capacity(gt.templates.len());
+        let mut lods = Vec::with_capacity(gt.templates.len());
+        for (ti, geom) in gt.templates.iter().enumerate() {
+            let mut polys = Vec::new();
+            let mut dummy_placements = Vec::new();
+            tpl_reader
+                .geometry(geom, 0, &[], &mut polys, &mut dummy_placements)
+                .with_context(|| format!("reading geometry template {ti}"))?;
+            let lod = polys.first().map_or(Lod::new(2, 0), |p| p.lod);
+            lods.push(lod);
+            tpls.push(SourceTemplate {
+                polygons: polys.into_iter().map(|p| p.polygon).collect(),
+            });
+        }
+        (tpls, lods)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     let mut city_objects = Vec::new();
     for (root, (id, object)) in file.objects.iter().enumerate() {
         // A building may be a member of a group, but one inside another building is a part of it.
@@ -180,12 +225,16 @@ pub fn parse(bytes: &[u8]) -> AnyResult<SourceDocument> {
                 .get(p.as_str())
                 .is_some_and(|&p| ObjectKind::of(&file.objects[p].1.kind).is_some())
         });
-        if ObjectKind::of(&object.kind) != Some(ObjectKind::Root) || in_building {
-            continue;
-        }
+        let feature_kind = match ObjectKind::of(&object.kind) {
+            Some(ObjectKind::Root) if !in_building => FeatureKind::Building,
+            Some(ObjectKind::Vegetation) if !in_building => FeatureKind::Vegetation,
+            _ => continue,
+        };
         let mut source = SourceObject {
             id: Some(id.clone()),
+            kind: feature_kind,
             polygons: Vec::new(),
+            placements: Vec::new(),
             installations: HashSet::new(),
             terrain_points: Vec::new(),
             attributes: object.attributes.clone().map_or_else(Map::new, flatten),
@@ -198,7 +247,7 @@ pub fn parse(bytes: &[u8]) -> AnyResult<SourceDocument> {
             let (id, object) = &file.objects[at];
             if at != root {
                 match ObjectKind::of(&object.kind) {
-                    Some(ObjectKind::Installation) => {
+                    Some(ObjectKind::Installation | ObjectKind::Vegetation) => {
                         source.installations.insert(owner);
                     }
                     Some(ObjectKind::Root | ObjectKind::Part) => {}
@@ -207,7 +256,13 @@ pub fn parse(bytes: &[u8]) -> AnyResult<SourceDocument> {
                 }
             }
             reader
-                .object(object, owner, &mut source.polygons)
+                .object(
+                    object,
+                    owner,
+                    &template_lods,
+                    &mut source.polygons,
+                    &mut source.placements,
+                )
                 .with_context(|| format!("reading object {id}"))?;
             owner += 1;
             for &child in children[at].iter().rev() {
@@ -216,13 +271,14 @@ pub fn parse(bytes: &[u8]) -> AnyResult<SourceDocument> {
                 }
             }
         }
-        if !source.polygons.is_empty() {
+        if !source.polygons.is_empty() || !source.placements.is_empty() {
             city_objects.push(source);
         }
     }
     Ok(SourceDocument {
         crs: file.metadata.and_then(|m| m.reference_system),
         lon_first: true,
+        templates,
         city_objects,
     })
 }
@@ -248,69 +304,106 @@ struct Reader<'a> {
 impl Reader<'_> {
     /// Appends the polygons of the surface geometries of `object` other than its LOD 0 footprints to `out`, each owned by `owner`.
     /// The inner shells of a solid bound voids, which no one sees, so they are left out.
-    fn object(&self, object: &Object, owner: u32, out: &mut Vec<OwnedPolygon>) -> AnyResult<()> {
+    fn object(
+        &self,
+        object: &Object,
+        owner: u32,
+        template_lods: &[Lod],
+        out: &mut Vec<OwnedPolygon>,
+        placements: &mut Vec<ImplicitPlacement>,
+    ) -> AnyResult<()> {
         for geometry in &object.geometry {
-            let (lod, surfaces) = match geometry {
-                Geometry::MultiSurface(g) | Geometry::CompositeSurface(g) => {
-                    let values = g.semantics.as_ref().and_then(|s| s.values.as_ref());
-                    let surfaces: Vec<_> = g
-                        .boundaries
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| (s, value(values, i)))
-                        .collect();
-                    (&g.lod, semantic(surfaces, g.semantics.as_ref())?)
-                }
-                Geometry::Solid(g) => {
-                    let values = g.semantics.as_ref().and_then(|s| s.values.as_ref());
-                    let shell_values = values.and_then(|v| v.first()).and_then(Option::as_ref);
-                    let surfaces: Vec<_> = g
-                        .boundaries
-                        .first()
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
-                        .map(|(i, s)| (s, value(shell_values, i)))
-                        .collect();
-                    (&g.lod, semantic(surfaces, g.semantics.as_ref())?)
-                }
-                Geometry::MultiSolid(g) | Geometry::CompositeSolid(g) => {
-                    let values = g.semantics.as_ref().and_then(|s| s.values.as_ref());
-                    let mut surfaces = Vec::new();
-                    for (solid, shells) in g.boundaries.iter().enumerate() {
-                        let shell_values = values
-                            .and_then(|v| v.get(solid))
-                            .and_then(Option::as_ref)
-                            .and_then(|v| v.first())
-                            .and_then(Option::as_ref);
-                        for (i, s) in shells.first().into_iter().flatten().enumerate() {
-                            surfaces.push((s, value(shell_values, i)));
-                        }
-                    }
-                    (&g.lod, semantic(surfaces, g.semantics.as_ref())?)
-                }
-                Geometry::Other => continue,
-            };
-            let lod = lod.lod()?;
-            if lod.major() == 0 {
-                continue;
+            self.geometry(geometry, owner, template_lods, out, placements)?;
+        }
+        Ok(())
+    }
+
+    fn geometry(
+        &self,
+        geometry: &Geometry,
+        owner: u32,
+        template_lods: &[Lod],
+        out: &mut Vec<OwnedPolygon>,
+        placements: &mut Vec<ImplicitPlacement>,
+    ) -> AnyResult<()> {
+        let (lod, surfaces) = match geometry {
+            Geometry::MultiSurface(g) | Geometry::CompositeSurface(g) => {
+                let values = g.semantics.as_ref().and_then(|s| s.values.as_ref());
+                let surfaces: Vec<_> = g
+                    .boundaries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s, value(values, i)))
+                    .collect();
+                (&g.lod, semantic(surfaces, g.semantics.as_ref())?)
             }
-            for (surface, part) in surfaces {
-                let mut rings = Rings::default();
-                for (r, ring) in surface.iter().enumerate() {
-                    let positions = ring
-                        .iter()
-                        .map(|&i| self.position(i))
-                        .collect::<AnyResult<Vec<_>>>()?;
-                    rings.push(positions, r > 0, false);
+            Geometry::Solid(g) => {
+                let values = g.semantics.as_ref().and_then(|s| s.values.as_ref());
+                let shell_values = values.and_then(|v| v.first()).and_then(Option::as_ref);
+                let surfaces: Vec<_> = g
+                    .boundaries
+                    .first()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(i, s)| (s, value(shell_values, i)))
+                    .collect();
+                (&g.lod, semantic(surfaces, g.semantics.as_ref())?)
+            }
+            Geometry::MultiSolid(g) | Geometry::CompositeSolid(g) => {
+                let values = g.semantics.as_ref().and_then(|s| s.values.as_ref());
+                let mut surfaces = Vec::new();
+                for (solid, shells) in g.boundaries.iter().enumerate() {
+                    let shell_values = values
+                        .and_then(|v| v.get(solid))
+                        .and_then(Option::as_ref)
+                        .and_then(|v| v.first())
+                        .and_then(Option::as_ref);
+                    for (i, s) in shells.first().into_iter().flatten().enumerate() {
+                        surfaces.push((s, value(shell_values, i)));
+                    }
                 }
-                if let Some(polygon) = rings.finish(part) {
-                    out.push(OwnedPolygon {
+                (&g.lod, semantic(surfaces, g.semantics.as_ref())?)
+            }
+            Geometry::GeometryInstance(inst) => {
+                let Some(&lod) = template_lods.get(inst.template) else {
+                    return Ok(());
+                };
+                if lod.major() != 0
+                    && let Some(&anchor_idx) = inst.boundaries.first()
+                {
+                    let reference_point = self.position(anchor_idx)?;
+                    placements.push(ImplicitPlacement {
                         owner,
                         lod,
-                        polygon,
+                        template: inst.template,
+                        matrix: inst.matrix.unwrap_or(IDENTITY_MATRIX),
+                        reference_point,
                     });
                 }
+                return Ok(());
+            }
+            Geometry::Other => return Ok(()),
+        };
+        let lod = lod.lod()?;
+        if lod.major() == 0 {
+            return Ok(());
+        }
+        for (surface, part) in surfaces {
+            let mut rings = Rings::default();
+            for (r, ring) in surface.iter().enumerate() {
+                let positions = ring
+                    .iter()
+                    .map(|&i| self.position(i))
+                    .collect::<AnyResult<Vec<_>>>()?;
+                rings.push(positions, r > 0, false);
+            }
+            if let Some(polygon) = rings.finish(part) {
+                out.push(OwnedPolygon {
+                    owner,
+                    lod,
+                    polygon,
+                });
             }
         }
         Ok(())

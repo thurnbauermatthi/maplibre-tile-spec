@@ -11,6 +11,7 @@ mod orient;
 mod simplify;
 mod tiler;
 mod triangulate;
+mod vegetation;
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -26,7 +27,7 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use self::crs::{Reprojector, epsg_of_srs_name};
-use self::model::{Building, Lod, SourceDocument};
+use self::model::{Building, FeatureKind, Lod, SourceDocument};
 use self::tiler::{BUILDINGS, GML_ID, LayerSpec, PART};
 use self::triangulate::Triangulator;
 use super::{ConvertArgs, Reencoder};
@@ -195,25 +196,59 @@ impl Reader<'_> {
         if reprojector.geographic && document.lon_first {
             document.swap_axes();
         }
-        let mut triangulator = Triangulator::default();
-        let mut buildings = Vec::with_capacity(document.city_objects.len());
-        for object in document.city_objects {
-            let Some(mut building) =
-                Building::new(object, self.lod, &reprojector, &mut triangulator)?
-            else {
-                continue;
-            };
-            if let Some(name) = self.ground_attribute {
-                let ground = building.attributes.get(name).and_then(Value::as_f64);
-                building.ground = Some(ground.with_context(|| {
-                    format!(
-                        "object {} has no numeric {name} attribute",
-                        building.id.as_deref().unwrap_or("without an id")
-                    )
-                })?);
+        let templates = document.templates;
+        let mut used_veg_templates = vec![false; templates.len()];
+        for obj in &document.city_objects {
+            if obj.kind == FeatureKind::Vegetation {
+                for pl in &obj.placements {
+                    if let Some(flag) = used_veg_templates.get_mut(pl.template) {
+                        *flag = true;
+                    }
+                }
             }
-            buildings.push(building);
         }
+        let mut prepare_tri = Triangulator::default();
+        let prepared_veg: Vec<Option<vegetation::PreparedTemplate>> = templates
+            .iter()
+            .zip(used_veg_templates)
+            .map(|(tpl, used)| {
+                if used {
+                    vegetation::prepare_template(&tpl.polygons, &mut prepare_tri)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let ground_attribute = self.ground_attribute;
+        let lod = self.lod;
+        let buildings: Vec<Building> = document
+            .city_objects
+            .into_par_iter()
+            .map_init(Triangulator::default, |triangulator, object| {
+                let Some(mut building) = Building::new(
+                    object,
+                    &templates,
+                    &prepared_veg,
+                    lod,
+                    &reprojector,
+                    triangulator,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if let Some(name) = ground_attribute {
+                    let ground = building.attributes.get(name).and_then(Value::as_f64);
+                    building.ground = Some(ground.with_context(|| {
+                        format!(
+                            "object {} has no numeric {name} attribute",
+                            building.id.as_deref().unwrap_or("without an id")
+                        )
+                    })?);
+                }
+                Ok(Some(building))
+            })
+            .filter_map(Result::transpose)
+            .collect::<AnyResult<_>>()?;
         Ok(Some(SourceFile {
             epsg,
             first,

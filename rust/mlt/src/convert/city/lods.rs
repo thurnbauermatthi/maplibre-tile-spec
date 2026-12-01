@@ -32,7 +32,7 @@ pub fn resolve(
     let key = |owner: u32, part: Option<Part>| {
         let kind = part.filter(|_| !unsplit.contains(&owner)).map(|p| match p {
             Part::Wall | Part::Window | Part::Door => Part::Wall,
-            Part::Roof | Part::Ground => p,
+            Part::Roof | Part::Ground | Part::Trunk | Part::Crown => p,
         });
         (owner, kind)
     };
